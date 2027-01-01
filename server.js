@@ -478,7 +478,7 @@ function saveBatches(batches) {
 app.get("/api/batches", (req, res) => res.json(loadBatches()));
 
 app.post("/api/batches", (req, res) => {
-  const { id, name, steps, negative_prompt } = req.body;
+  const { id, name, steps, negative_prompt, identity_lock } = req.body;
   if (!name || !Array.isArray(steps)) {
     return res.status(400).json({ error: "name and steps required" });
   }
@@ -488,6 +488,11 @@ app.post("/api/batches", (req, res) => {
   const entry = { id: entryId, name, steps };
   if (typeof negative_prompt === "string")
     entry.negative_prompt = negative_prompt;
+  if (identity_lock && typeof identity_lock === "object")
+    entry.identity_lock = {
+      enabled: !!identity_lock.enabled,
+      text: String(identity_lock.text ?? ""),
+    };
   if (existing !== -1) {
     batches[existing] = entry;
   } else {

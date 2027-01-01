@@ -847,6 +847,20 @@
         font-size: 0.82rem;
         text-align: center;
       }
+      .batch-identity label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 10px 0 6px;
+        cursor: pointer;
+      }
+      .batch-identity input[type="checkbox"] {
+        width: auto;
+        margin: 0;
+      }
+      .batch-identity textarea {
+        min-height: 60px;
+      }
       .batch-preview-overlay {
         position: fixed;
         inset: 0;
@@ -2295,6 +2309,21 @@ a photo of an astronaut riding a horse on mars</textarea>
           <button class="batch-add-step" onclick="addBatchStep()">
             + Add Step
           </button>
+          <div class="batch-identity">
+            <label title="Append this instruction to every step's prompt">
+              <input
+                type="checkbox"
+                id="batchIdentityCb"
+                onchange="updateIdentityTextVisibility()"
+              />
+              Identity lock
+            </label>
+            <textarea
+              id="batchIdentityText"
+              aria-label="Identity lock instruction"
+              style="display: none"
+            ></textarea>
+          </div>
           <div class="batch-save-row">
             <input type="text" id="batchSaveName" placeholder="Batch name…" />
             <button class="batch-action-btn" onclick="saveBatch()">Save</button>
@@ -2793,6 +2822,36 @@ text, watermark, blurry, ugly, deformed</textarea>
 
       // ── Batch mode ──────────────────────────────────────────────────────────
 
+      const DEFAULT_IDENTITY_TEXT =
+        "Preserve the person's exact identity: same face, facial features, skin tone, hair and body proportions as in the input image.";
+
+      function getIdentityLock() {
+        return {
+          enabled: document.getElementById("batchIdentityCb").checked,
+          text: document.getElementById("batchIdentityText").value,
+        };
+      }
+
+      function setIdentityLock(lock) {
+        document.getElementById("batchIdentityCb").checked = !!lock?.enabled;
+        document.getElementById("batchIdentityText").value =
+          lock?.text || DEFAULT_IDENTITY_TEXT;
+        updateIdentityTextVisibility();
+      }
+
+      function updateIdentityTextVisibility() {
+        document.getElementById("batchIdentityText").style.display =
+          document.getElementById("batchIdentityCb").checked ? "" : "none";
+      }
+
+      // Instruction to append to each step's prompt, or "" when off.
+      function activeIdentityText() {
+        const lock = getIdentityLock();
+        return lock.enabled ? lock.text.trim() : "";
+      }
+
+      setIdentityLock(null);
+
       function toggleBatchMode() {
         const wf = document.getElementById("workflowType").value;
         if (wf !== "qwen2511") return;
@@ -2987,6 +3046,7 @@ text, watermark, blurry, ugly, deformed</textarea>
       function showBatchPreview() {
         if (batchSteps.length === 0) return;
         let totalJobs = 0;
+        const identityText = activeIdentityText();
         const items = batchSteps
           .map((step, idx) => {
             const count = step.count || 1;
@@ -3014,6 +3074,12 @@ text, watermark, blurry, ugly, deformed</textarea>
           .join("");
         document.getElementById("batchPreviewContent").innerHTML =
           items +
+          (identityText
+            ? `<div class="batch-preview-step">
+                <div class="batch-preview-step-label">Identity lock (added to every prompt)</div>
+                <div class="batch-preview-step-prompt">${escapeHtml(identityText)}</div>
+              </div>`
+            : "") +
           `<div class="batch-preview-total">Total: ${totalJobs} job${totalJobs !== 1 ? "s" : ""}</div>`;
         document.getElementById("batchPreviewOverlay").style.display = "flex";
       }
@@ -3071,6 +3137,7 @@ text, watermark, blurry, ugly, deformed</textarea>
         // Batches saved before negative prompts were stored have none
         document.getElementById("negative").value =
           batch.negative_prompt ?? normalNegative;
+        setIdentityLock(batch.identity_lock);
         document.getElementById("batchLoadDropdown").style.display = "none";
         renderBatchSteps();
         setStatus(`Loaded batch: ${batch.name}`, "success");
@@ -3102,6 +3169,7 @@ text, watermark, blurry, ugly, deformed</textarea>
             name,
             steps: batchSteps,
             negative_prompt: document.getElementById("negative").value,
+            identity_lock: getIdentityLock(),
           };
           const existing = savedBatches.find((b) => b.name === name);
           if (existing) body.id = existing.id;
@@ -3147,9 +3215,15 @@ text, watermark, blurry, ugly, deformed</textarea>
         const negative_prompt = document.getElementById("negative").value;
         const loras = getActiveLoras();
 
+        const identityText = activeIdentityText();
         const unit = {
           type: "batch",
-          steps: batchSteps.map((s) => ({ ...s })),
+          steps: batchSteps.map((s) => ({
+            ...s,
+            prompt: identityText
+              ? `${s.prompt.trim()}\n\n${identityText}`
+              : s.prompt,
+          })),
           baseImages,
           negative_prompt,
           loras,
