@@ -3825,14 +3825,16 @@ text, watermark, blurry, ugly, deformed</textarea>
       async function loadFromEntry(entry, imgBase) {
         showImage(`${imgBase}${entry.filename}`, entry.filename);
         document.getElementById("prompt").value = entry.prompt;
-        if (batchMode) normalNegative = entry.negative_prompt || "";
-        else
-          document.getElementById("negative").value =
-            entry.negative_prompt || "";
         if (entry.workflow_type) {
           document.getElementById("workflowType").value = entry.workflow_type;
           onWorkflowChange();
         }
+        // Must follow onWorkflowChange, which fills in the workflow's default.
+        // Entries with no recorded negative prompt keep that default.
+        if (batchMode) normalNegative = entry.negative_prompt ?? "";
+        else if (entry.negative_prompt != null || !entry.workflow_type)
+          document.getElementById("negative").value =
+            entry.negative_prompt ?? "";
         document.querySelectorAll(".lora-toggle").forEach((btn) => {
           btn.classList.toggle(
             "active",
