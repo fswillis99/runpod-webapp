@@ -1434,6 +1434,31 @@ app.get("/api/status/:jobId", async (req, res) => {
   }
 });
 
+// Cancel a queued or running RunPod job.
+app.post("/api/cancel/:jobId", async (req, res) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/cancel/${encodeURIComponent(req.params.jobId)}`,
+      { method: "POST", headers },
+    );
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = {};
+    }
+    if (!response.ok) {
+      return res.status(response.status).json({
+        error: data.error || text || `RunPod returned ${response.status}`,
+      });
+    }
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 const SERVER_START = Date.now();
 app.get("/api/ping", (req, res) => res.json({ startedAt: SERVER_START }));
 

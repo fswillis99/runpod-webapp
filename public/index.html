@@ -631,6 +631,10 @@
           border-color 0.2s,
           color 0.2s;
       }
+      .batch-action-btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
       .batch-action-btn:hover {
         border-color: #6366f1;
         color: #6366f1;
@@ -2735,6 +2739,8 @@ text, watermark, blurry, ugly, deformed</textarea>
       let batchStepJobCounts = {}; // stepId → {total, completed} for tracking step completion
       let batchTotalJobs = 0;
       let batchCompletedJobs = 0;
+      let batchRunId = 0; // increments each time a batch starts
+      let batchCancelling = false; // cancel requested, waiting for jobs to end
       let savedBatches = [];
       // Batch mode and normal mode each keep their own negative prompt; the
       // textarea holds the active one and these hold the inactive one.
@@ -2984,6 +2990,8 @@ text, watermark, blurry, ugly, deformed</textarea>
       function startBatchUnit(unit) {
         // Compute the expected total upfront so the progress bar denominator
         // is stable from the moment we start.
+        batchRunId++;
+        batchCancelling = false;
         batchPendingJobs = {};
         batchStepJobCounts = {};
         batchCompletedJobs = 0;
@@ -3018,6 +3026,74 @@ text, watermark, blurry, ugly, deformed</textarea>
         document.getElementById("downloadBtn").style.visibility = "hidden";
         updateQueueDisplay();
         maybeFillSlots();
+      }
+
+      // Ask RunPod to cancel a submitted job. Its slot is released by the poll
+      // loop once RunPod reports a final status.
+      async function requestJobCancel(params) {
+        try {
+          const res = await fetch(
+            `/api/cancel/${encodeURIComponent(params.jobId)}`,
+            { method: "POST" },
+          );
+          const data = await res.json();
+          if (!res.ok || data.error)
+            throw new Error(data.error || `HTTP ${res.status}`);
+        } catch (err) {
+          // The job may simply have finished first
+          if (!activeJobParams.includes(params)) return;
+          batchCancelling = false; // allow another attempt
+          updateQueueDisplay();
+          setStatus("Cancel failed: " + err.message, "error");
+        }
+      }
+
+      // Stop the current batch: drop its unsent jobs and cancel submitted ones.
+      async function cancelBatch() {
+        const runId = batchRunId;
+        const ok = await showConfirm(
+          "Cancel this batch? Running and queued jobs will be stopped.",
+          "Cancel batch",
+          "Keep running",
+        );
+        // The batch may have finished while the dialog was open
+        if (!ok || runId !== batchRunId || batchTotalJobs === 0) return;
+
+        batchCancelling = true;
+        jobQueue = jobQueue.filter((job) => !job.batchStepId);
+        batchPendingJobs = {};
+        setStatus("Cancelling batch…");
+        for (const params of activeJobParams) {
+          if (!params?.batchStepId) continue;
+          params.cancelled = true;
+          // Without an id yet, runJob sends the cancel once it has one
+          if (params.jobId) requestJobCancel(params);
+        }
+        settleQueue();
+      }
+
+      // Close out a cancelled batch and, once nothing is left to run, start the
+      // next pending submission.
+      function settleQueue() {
+        if (
+          batchCancelling &&
+          !activeJobParams.some((params) => params?.batchStepId)
+        ) {
+          batchCancelling = false;
+          batchTotalJobs = 0;
+          batchCompletedJobs = 0;
+          setStatus("Batch cancelled.", "success");
+        }
+        if (isProcessing && isBatchDone()) {
+          setSpinner(false);
+          isProcessing = false;
+          batchTotalJobs = 0;
+          batchCompletedJobs = 0;
+          if (pendingBatches.length > 0) {
+            startNextPendingBatch();
+          }
+        }
+        updateQueueDisplay();
       }
 
       function startNextPendingBatch() {
@@ -3258,13 +3334,16 @@ text, watermark, blurry, ugly, deformed</textarea>
         if (stepCount) stepCount.completed++;
 
         // Queue child jobs for every parent output (not just the first)
-        const pending = batchPendingJobs[params.batchStepId] || [];
+        const pending = params.cancelled
+          ? []
+          : batchPendingJobs[params.batchStepId] || [];
         if (pending.length > 0) {
           try {
             const res = await fetch(
               `/api/image-b64/${encodeURIComponent(filename)}`,
             );
             const { data } = await res.json();
+            if (params.cancelled) return; // cancelled during the fetch
             for (const pendingParams of pending) {
               const count = pendingParams.batchCount || 1;
               const chainedParams = {
@@ -3448,7 +3527,9 @@ text, watermark, blurry, ugly, deformed</textarea>
             pendingCount > 0
               ? ` · ${pendingCount} step${pendingCount !== 1 ? "s" : ""} waiting on chain`
               : "";
-          const html = `<div class="batch-progress-row">Batch: ${batchCompletedJobs} / ${batchTotalJobs} jobs complete${pendingNote}</div>`;
+          const html = `<div class="batch-progress-row">Batch: ${batchCompletedJobs} / ${batchTotalJobs} jobs complete${pendingNote}
+            <button class="batch-action-btn" onclick="cancelBatch()" ${batchCancelling ? "disabled" : ""}>${batchCancelling ? "Cancelling…" : "Cancel batch"}</button>
+          </div>`;
           if (batchProgressEl) {
             batchProgressEl.outerHTML = html;
           } else {
@@ -4752,7 +4833,9 @@ text, watermark, blurry, ugly, deformed</textarea>
           const data = await res.json();
           if (data.error) throw new Error(data.error);
           jobId = data.id;
-          setStatus(`Job submitted — polling (id: ${jobId})…`);
+          params.jobId = jobId;
+          if (params.cancelled) requestJobCancel(params);
+          else setStatus(`Job submitted — polling (id: ${jobId})…`);
         } catch (err) {
           setStatus("Submission failed: " + err.message, "error");
           finishJob(slotIdx);
@@ -4770,7 +4853,7 @@ text, watermark, blurry, ugly, deformed</textarea>
             if (status === "IN_QUEUE" || status === "IN_PROGRESS") {
               activeJobStatus[slotIdx] = status;
               updateQueueDisplay();
-              if (!turboMode) {
+              if (!turboMode && !params.cancelled) {
                 const queueNote =
                   jobQueue.length > 0 ? ` · ${jobQueue.length} queued` : "";
                 setStatus(
@@ -4819,6 +4902,9 @@ text, watermark, blurry, ugly, deformed</textarea>
               refreshCredits();
               await handleBatchChain(params, imageEntry.filename);
               finishJob(slotIdx);
+            } else if (status === "CANCELLED") {
+              setStatus("Job cancelled.");
+              finishJob(slotIdx);
             } else if (status === "FAILED") {
               throw new Error(
                 `Job failed: ${data.error || JSON.stringify(data.output) || "no details"}`,
@@ -4840,16 +4926,7 @@ text, watermark, blurry, ugly, deformed</textarea>
         activeJobParams[slotIdx] = null;
         activeJobStatus[slotIdx] = null;
         maybeFillSlots(); // fill freed slot from within-unit queue if any
-        if (isBatchDone()) {
-          setSpinner(false);
-          isProcessing = false;
-          batchTotalJobs = 0;
-          batchCompletedJobs = 0;
-          if (pendingBatches.length > 0) {
-            startNextPendingBatch();
-          }
-        }
-        updateQueueDisplay();
+        settleQueue();
       }
 
       async function refreshCredits() {
