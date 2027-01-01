@@ -98,6 +98,16 @@ Image editing — provide a source image and a prompt describing the desired tra
 
 To upload a source image, click the upload area or drag and drop a file onto it.
 
+#### Batch mode
+
+Click **Batch** (Qwen-Image 2511 only) to run several prompts on the same input. Each step has a prompt, an image count (1–10), and an input: the original images or the output of an earlier step.
+
+- **Negative prompt** — batch mode keeps its own negative prompt, which is saved and loaded with the batch. Leaving batch mode brings back the one you had before.
+- **Identity lock** — adds an instruction to preserve the person's likeness to the end of every step's prompt. You can edit the text, and it is saved with the batch.
+- **Save / Load** — store the batch by name and reopen it later.
+- **Export / Export all / Import** — download the batch in the editor, or all saved batches, as a JSON file, and add batches from such a file. Input images and LoRA selections are not included. Importing never overwrites: a batch whose name is taken is added as "Name (2)".
+- **Cancel batch** — shown next to the batch progress while it runs. Stops queued jobs and cancels the ones already sent to RunPod, then starts the next pending submission. A job that finishes before the cancel reaches it is still saved to history.
+
 ---
 
 ## Generating an Image

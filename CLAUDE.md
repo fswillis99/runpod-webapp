@@ -27,6 +27,7 @@ All JSON files are auto-created on first use. They are gitignored and should nev
 | `history.json`         | Last 20 generation records (prompt, filename, timestamp, etc.)      |
 | `libraries.json`       | Library definitions and their entries                               |
 | `execution_times.json` | Per-generation timing + RunPod credit balance at time of generation |
+| `batches.json`         | Saved batches (steps, negative prompt, identity lock)               |
 | `trash.json`           | Manifest of trashed images (path, original metadata)                |
 
 ### API surface
@@ -45,6 +46,9 @@ All routes are in `server.js`. Key groups:
 - `POST /api/preview-workflow` — return workflow JSON without submitting to RunPod
 - `POST /api/generate` — submit generation job
 - `GET /api/status/:jobId` — poll job status
+- `POST /api/cancel/:jobId` — cancel a queued or running RunPod job
+- `GET|POST /api/batches`, `DELETE /api/batches/:id` — saved batch CRUD
+- `POST /api/batches/import` — validate and add batches from an export file (regenerates all ids)
 
 ### Workflow types
 
