@@ -2707,6 +2707,10 @@ text, watermark, blurry, ugly, deformed</textarea>
       let batchTotalJobs = 0;
       let batchCompletedJobs = 0;
       let savedBatches = [];
+      // Batch mode and normal mode each keep their own negative prompt; the
+      // textarea holds the active one and these hold the inactive one.
+      let normalNegative = ""; // meaningful only while in batch mode
+      let batchNegative = null; // null until batch mode has been used
 
       function maxConcurrent() {
         return turboMode ? 2 : 1;
@@ -2754,6 +2758,7 @@ text, watermark, blurry, ugly, deformed</textarea>
           : "none";
         if (!isBatchable && batchMode) {
           batchMode = false;
+          batchNegative = document.getElementById("negative").value;
           document.getElementById("batchBtn").classList.remove("active");
           document.getElementById("batchSection").style.display = "none";
           document.getElementById("promptSection").style.display = "";
@@ -2765,7 +2770,8 @@ text, watermark, blurry, ugly, deformed</textarea>
           document.getElementById("negative").value =
             "低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲";
         } else if (wf === "qwen2511") {
-          document.getElementById("negative").value = "";
+          // Staying in batch mode: keep the batch's own negative prompt
+          if (!batchMode) document.getElementById("negative").value = "";
         } else if (wf === "flux") {
           document.getElementById("width").value = 1024;
           document.getElementById("height").value = 1024;
@@ -2791,6 +2797,14 @@ text, watermark, blurry, ugly, deformed</textarea>
         const wf = document.getElementById("workflowType").value;
         if (wf !== "qwen2511") return;
         batchMode = !batchMode;
+        const negativeEl = document.getElementById("negative");
+        if (batchMode) {
+          normalNegative = negativeEl.value;
+          if (batchNegative !== null) negativeEl.value = batchNegative;
+        } else {
+          batchNegative = negativeEl.value;
+          negativeEl.value = normalNegative;
+        }
         document
           .getElementById("batchBtn")
           .classList.toggle("active", batchMode);
@@ -3054,6 +3068,9 @@ text, watermark, blurry, ugly, deformed</textarea>
         if (!batch) return;
         batchSteps = batch.steps.map((s) => ({ ...s }));
         document.getElementById("batchSaveName").value = batch.name;
+        // Batches saved before negative prompts were stored have none
+        document.getElementById("negative").value =
+          batch.negative_prompt ?? normalNegative;
         document.getElementById("batchLoadDropdown").style.display = "none";
         renderBatchSteps();
         setStatus(`Loaded batch: ${batch.name}`, "success");
@@ -3081,7 +3098,11 @@ text, watermark, blurry, ugly, deformed</textarea>
           return;
         }
         try {
-          const body = { name, steps: batchSteps };
+          const body = {
+            name,
+            steps: batchSteps,
+            negative_prompt: document.getElementById("negative").value,
+          };
           const existing = savedBatches.find((b) => b.name === name);
           if (existing) body.id = existing.id;
           const res = await fetch("/api/batches", {
@@ -3505,7 +3526,10 @@ text, watermark, blurry, ugly, deformed</textarea>
       async function loadFromEntry(entry, imgBase) {
         showImage(`${imgBase}${entry.filename}`, entry.filename);
         document.getElementById("prompt").value = entry.prompt;
-        document.getElementById("negative").value = entry.negative_prompt || "";
+        if (batchMode) normalNegative = entry.negative_prompt || "";
+        else
+          document.getElementById("negative").value =
+            entry.negative_prompt || "";
         if (entry.workflow_type) {
           document.getElementById("workflowType").value = entry.workflow_type;
           onWorkflowChange();
