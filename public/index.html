@@ -2332,6 +2332,36 @@ a photo of an astronaut riding a horse on mars</textarea>
             <input type="text" id="batchSaveName" placeholder="Batch name…" />
             <button class="batch-action-btn" onclick="saveBatch()">Save</button>
           </div>
+          <div class="batch-save-row">
+            <button
+              class="batch-action-btn"
+              onclick="exportCurrentBatch()"
+              title="Download the batch in the editor as JSON"
+            >
+              Export
+            </button>
+            <button
+              class="batch-action-btn"
+              onclick="exportAllBatches()"
+              title="Download all saved batches as JSON"
+            >
+              Export all
+            </button>
+            <button
+              class="batch-action-btn"
+              onclick="document.getElementById('batchImportInput').click()"
+              title="Add batches from an exported JSON file"
+            >
+              Import
+            </button>
+            <input
+              type="file"
+              id="batchImportInput"
+              accept="application/json,.json"
+              style="display: none"
+              onchange="importBatches(this)"
+            />
+          </div>
         </div>
         <div id="lorasSection" style="display: none">
           <label>LoRAs</label>
@@ -3260,6 +3290,104 @@ text, watermark, blurry, ugly, deformed</textarea>
           setStatus("Batch saved.", "success");
         } catch (err) {
           setStatus("Save failed: " + err.message, "error");
+        }
+      }
+
+      function downloadBatchFile(batches, basename) {
+        const file = {
+          type: "runpod-webapp-batches",
+          version: 1,
+          batches: batches.map(
+            ({ name, steps, negative_prompt, identity_lock }) => ({
+              name,
+              steps,
+              negative_prompt,
+              identity_lock,
+            }),
+          ),
+        };
+        const blob = new Blob([JSON.stringify(file, null, 2)], {
+          type: "application/json",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${basename}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      function exportCurrentBatch() {
+        if (batchSteps.length === 0) {
+          setStatus("No steps to export.", "error");
+          return;
+        }
+        const name =
+          document.getElementById("batchSaveName").value.trim() ||
+          "Untitled batch";
+        downloadBatchFile(
+          [
+            {
+              name,
+              steps: batchSteps,
+              negative_prompt: document.getElementById("negative").value,
+              identity_lock: getIdentityLock(),
+            },
+          ],
+          `batch-${name.replace(/[\\/:*?"<>|\s]+/g, "-")}`,
+        );
+        setStatus(`Exported batch: ${name}`, "success");
+      }
+
+      async function exportAllBatches() {
+        await loadSavedBatches();
+        if (savedBatches.length === 0) {
+          setStatus("No saved batches to export.", "error");
+          return;
+        }
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        downloadBatchFile(
+          savedBatches,
+          `batches-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`,
+        );
+        setStatus(
+          `Exported ${savedBatches.length} batch${savedBatches.length !== 1 ? "es" : ""}.`,
+          "success",
+        );
+      }
+
+      async function importBatches(input) {
+        const file = input.files[0];
+        input.value = ""; // allow choosing the same file again
+        if (!file) return;
+        try {
+          let parsed;
+          try {
+            parsed = JSON.parse(await file.text());
+          } catch {
+            throw new Error("not a valid JSON file");
+          }
+          if (!parsed || typeof parsed !== "object")
+            throw new Error("not a batch export file");
+          const res = await fetch("/api/batches/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(parsed),
+          });
+          const data = await res.json();
+          if (data.error) throw new Error(data.error);
+          await loadSavedBatches();
+          if (data.imported.length === 1) {
+            loadBatchFromSaved(data.imported[0].id);
+            setStatus(`Imported batch: ${data.imported[0].name}`, "success");
+          } else {
+            setStatus(`Imported ${data.imported.length} batches.`, "success");
+          }
+        } catch (err) {
+          setStatus("Import failed: " + err.message, "error");
         }
       }
 
