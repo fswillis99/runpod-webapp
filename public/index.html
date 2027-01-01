@@ -2766,7 +2766,7 @@ text, watermark, blurry, ugly, deformed</textarea>
       let batchMode = false;
       let batchSteps = []; // [{id, prompt, count, chainFrom}]
       let batchPendingJobs = {}; // stepId → [stepParams] waiting for that step's outputs
-      let batchStepJobCounts = {}; // stepId → {total, completed} for tracking step completion
+      let batchStepJobCounts = {}; // stepId → {total, ended} for tracking step completion
       let batchTotalJobs = 0;
       let batchCompletedJobs = 0;
       let batchRunId = 0; // increments each time a batch starts
@@ -3041,11 +3041,11 @@ text, watermark, blurry, ugly, deformed</textarea>
             batchCount: count,
           };
           if (step.chainFrom === "original") {
-            batchStepJobCounts[step.id] = { total: count, completed: 0 };
+            batchStepJobCounts[step.id] = { total: count, ended: 0 };
             for (let c = 0; c < count; c++) jobQueue.push({ ...stepParams });
           } else {
             // Count unknown until parent outputs arrive; initialise to 0
-            batchStepJobCounts[step.id] = { total: 0, completed: 0 };
+            batchStepJobCounts[step.id] = { total: 0, ended: 0 };
             if (!batchPendingJobs[step.chainFrom])
               batchPendingJobs[step.chainFrom] = [];
             batchPendingJobs[step.chainFrom].push(stepParams);
@@ -3457,10 +3457,6 @@ text, watermark, blurry, ugly, deformed</textarea>
         if (!params.batchStepId) return;
         batchCompletedJobs++;
 
-        // Track completion count for this step
-        const stepCount = batchStepJobCounts[params.batchStepId];
-        if (stepCount) stepCount.completed++;
-
         // Queue child jobs for every parent output (not just the first)
         const pending = params.cancelled
           ? []
@@ -3490,12 +3486,31 @@ text, watermark, blurry, ugly, deformed</textarea>
           maybeFillSlots();
         }
 
-        // Only remove pending list once the parent step has fully completed
-        if (stepCount && stepCount.completed >= stepCount.total) {
-          delete batchPendingJobs[params.batchStepId];
-        }
-
         updateQueueDisplay();
+      }
+
+      // Record that a batch job has ended, whether it succeeded, failed or was
+      // removed. Must run after any chained jobs have been queued.
+      function endBatchJob(params) {
+        if (!params?.batchStepId) return;
+        const stepCount = batchStepJobCounts[params.batchStepId];
+        if (!stepCount) return;
+        stepCount.ended++;
+        closeStepIfDone(params.batchStepId);
+      }
+
+      // Once a step can produce no more outputs, stop its chained steps from
+      // waiting on it. Steps left without any input are closed in turn.
+      function closeStepIfDone(stepId) {
+        const parentOpen = Object.values(batchPendingJobs).some((children) =>
+          children.some((child) => child.batchStepId === stepId),
+        );
+        if (parentOpen) return; // more jobs may still be added to this step
+        const stepCount = batchStepJobCounts[stepId];
+        if (stepCount.ended < stepCount.total) return;
+        const children = batchPendingJobs[stepId] || [];
+        delete batchPendingJobs[stepId];
+        children.forEach((child) => closeStepIfDone(child.batchStepId));
       }
 
       // ────────────────────────────────────────────────────────────────────────
@@ -3747,8 +3762,9 @@ text, watermark, blurry, ugly, deformed</textarea>
       }
 
       function removeFromQueue(index) {
-        jobQueue.splice(index, 1);
-        updateQueueDisplay();
+        const [removed] = jobQueue.splice(index, 1);
+        endBatchJob(removed);
+        settleQueue();
       }
 
       function escapeHtml(str) {
@@ -3809,14 +3825,16 @@ text, watermark, blurry, ugly, deformed</textarea>
       async function loadFromEntry(entry, imgBase) {
         showImage(`${imgBase}${entry.filename}`, entry.filename);
         document.getElementById("prompt").value = entry.prompt;
-        if (batchMode) normalNegative = entry.negative_prompt || "";
-        else
-          document.getElementById("negative").value =
-            entry.negative_prompt || "";
         if (entry.workflow_type) {
           document.getElementById("workflowType").value = entry.workflow_type;
           onWorkflowChange();
         }
+        // Must follow onWorkflowChange, which fills in the workflow's default.
+        // Entries with no recorded negative prompt keep that default.
+        if (batchMode) normalNegative = entry.negative_prompt ?? "";
+        else if (entry.negative_prompt != null || !entry.workflow_type)
+          document.getElementById("negative").value =
+            entry.negative_prompt ?? "";
         document.querySelectorAll(".lora-toggle").forEach((btn) => {
           btn.classList.toggle(
             "active",
@@ -5050,6 +5068,7 @@ text, watermark, blurry, ugly, deformed</textarea>
       }
 
       function finishJob(slotIdx) {
+        endBatchJob(activeJobParams[slotIdx]);
         slotActive[slotIdx] = false;
         activeJobParams[slotIdx] = null;
         activeJobStatus[slotIdx] = null;
