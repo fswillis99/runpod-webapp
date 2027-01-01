@@ -1,5 +1,6 @@
 require("dotenv").config();
 const express = require("express");
+const crypto = require("crypto");
 const fetch = require("node-fetch");
 const fs = require("fs");
 const path = require("path");
@@ -478,7 +479,7 @@ function saveBatches(batches) {
 app.get("/api/batches", (req, res) => res.json(loadBatches()));
 
 app.post("/api/batches", (req, res) => {
-  const { id, name, steps } = req.body;
+  const { id, name, steps, negative_prompt, identity_lock } = req.body;
   if (!name || !Array.isArray(steps)) {
     return res.status(400).json({ error: "name and steps required" });
   }
@@ -486,6 +487,13 @@ app.post("/api/batches", (req, res) => {
   const entryId = id || Date.now();
   const existing = batches.findIndex((b) => b.id === entryId);
   const entry = { id: entryId, name, steps };
+  if (typeof negative_prompt === "string")
+    entry.negative_prompt = negative_prompt;
+  if (identity_lock && typeof identity_lock === "object")
+    entry.identity_lock = {
+      enabled: !!identity_lock.enabled,
+      text: String(identity_lock.text ?? ""),
+    };
   if (existing !== -1) {
     batches[existing] = entry;
   } else {
@@ -493,6 +501,84 @@ app.post("/api/batches", (req, res) => {
   }
   saveBatches(batches);
   res.json(entry);
+});
+
+// Validate one batch from an import file and rebuild it from known fields only.
+// Step ids are regenerated: the UI puts them in inline handlers, so ids from a
+// file must never be used.
+function normalizeImportedBatch(raw, n) {
+  const fail = (msg) => {
+    throw new Error(`Batch ${n}: ${msg}`);
+  };
+  if (!raw || typeof raw !== "object") fail("not an object");
+  if (typeof raw.name !== "string" || !raw.name.trim()) fail("name required");
+  if (!Array.isArray(raw.steps) || raw.steps.length === 0)
+    fail("at least one step required");
+
+  const newIds = new Map(); // file step id -> new id, earlier steps only
+  const steps = raw.steps.map((step, i) => {
+    const label = `step ${i + 1}`;
+    if (!step || typeof step !== "object") fail(`${label} is not an object`);
+    if (typeof step.prompt !== "string") fail(`${label} has no prompt text`);
+    const count = step.count ?? 1;
+    if (!Number.isInteger(count) || count < 1 || count > 10)
+      fail(`${label} count must be 1-10`);
+    let chainFrom = "original";
+    if ((step.chainFrom ?? "original") !== "original") {
+      chainFrom = newIds.get(step.chainFrom);
+      if (!chainFrom) fail(`${label} must chain from an earlier step`);
+    }
+    const id = crypto.randomUUID();
+    if (step.id != null) {
+      if (newIds.has(step.id)) fail(`${label} has a duplicate id`);
+      newIds.set(step.id, id);
+    }
+    return { id, prompt: step.prompt, count, chainFrom };
+  });
+
+  const batch = { name: raw.name.trim(), steps };
+  if (raw.negative_prompt != null) {
+    if (typeof raw.negative_prompt !== "string")
+      fail("negative_prompt must be text");
+    batch.negative_prompt = raw.negative_prompt;
+  }
+  if (raw.identity_lock != null) {
+    const { enabled, text } = raw.identity_lock;
+    if (typeof enabled !== "boolean" || typeof text !== "string")
+      fail("identity_lock is invalid");
+    batch.identity_lock = { enabled, text };
+  }
+  return batch;
+}
+
+// Import batches from an export file. All or nothing; never overwrites.
+app.post("/api/batches/import", (req, res) => {
+  const { type, version, batches: incoming } = req.body;
+  if (type !== "runpod-webapp-batches" || !Array.isArray(incoming))
+    return res.status(400).json({ error: "not a batch export file" });
+  if (version !== 1)
+    return res.status(400).json({ error: "unsupported file version" });
+  if (incoming.length === 0)
+    return res.status(400).json({ error: "file contains no batches" });
+
+  let imported;
+  try {
+    imported = incoming.map((raw, i) => normalizeImportedBatch(raw, i + 1));
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  const batches = loadBatches();
+  const names = new Set(batches.map((b) => b.name));
+  let nextId = Math.max(Date.now(), ...batches.map((b) => b.id + 1));
+  imported = imported.map((batch) => {
+    let name = batch.name;
+    for (let n = 2; names.has(name); n++) name = `${batch.name} (${n})`;
+    names.add(name);
+    return { ...batch, id: nextId++, name };
+  });
+  saveBatches([...imported, ...batches]);
+  res.json({ imported });
 });
 
 app.delete("/api/batches/:id", (req, res) => {
@@ -1422,6 +1508,31 @@ app.get("/api/status/:jobId", async (req, res) => {
       headers,
     });
     res.json(await response.json());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Cancel a queued or running RunPod job.
+app.post("/api/cancel/:jobId", async (req, res) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/cancel/${encodeURIComponent(req.params.jobId)}`,
+      { method: "POST", headers },
+    );
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = {};
+    }
+    if (!response.ok) {
+      return res.status(response.status).json({
+        error: data.error || text || `RunPod returned ${response.status}`,
+      });
+    }
+    res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

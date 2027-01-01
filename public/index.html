@@ -631,6 +631,10 @@
           border-color 0.2s,
           color 0.2s;
       }
+      .batch-action-btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
       .batch-action-btn:hover {
         border-color: #6366f1;
         color: #6366f1;
@@ -846,6 +850,20 @@
         color: #555;
         font-size: 0.82rem;
         text-align: center;
+      }
+      .batch-identity label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 10px 0 6px;
+        cursor: pointer;
+      }
+      .batch-identity input[type="checkbox"] {
+        width: auto;
+        margin: 0;
+      }
+      .batch-identity textarea {
+        min-height: 60px;
       }
       .batch-preview-overlay {
         position: fixed;
@@ -2295,9 +2313,54 @@ a photo of an astronaut riding a horse on mars</textarea>
           <button class="batch-add-step" onclick="addBatchStep()">
             + Add Step
           </button>
+          <div class="batch-identity">
+            <label title="Append this instruction to every step's prompt">
+              <input
+                type="checkbox"
+                id="batchIdentityCb"
+                onchange="updateIdentityTextVisibility()"
+              />
+              Identity lock
+            </label>
+            <textarea
+              id="batchIdentityText"
+              aria-label="Identity lock instruction"
+              style="display: none"
+            ></textarea>
+          </div>
           <div class="batch-save-row">
             <input type="text" id="batchSaveName" placeholder="Batch name…" />
             <button class="batch-action-btn" onclick="saveBatch()">Save</button>
+          </div>
+          <div class="batch-save-row">
+            <button
+              class="batch-action-btn"
+              onclick="exportCurrentBatch()"
+              title="Download the batch in the editor as JSON"
+            >
+              Export
+            </button>
+            <button
+              class="batch-action-btn"
+              onclick="exportAllBatches()"
+              title="Download all saved batches as JSON"
+            >
+              Export all
+            </button>
+            <button
+              class="batch-action-btn"
+              onclick="document.getElementById('batchImportInput').click()"
+              title="Add batches from an exported JSON file"
+            >
+              Import
+            </button>
+            <input
+              type="file"
+              id="batchImportInput"
+              accept="application/json,.json"
+              style="display: none"
+              onchange="importBatches(this)"
+            />
           </div>
         </div>
         <div id="lorasSection" style="display: none">
@@ -2706,7 +2769,13 @@ text, watermark, blurry, ugly, deformed</textarea>
       let batchStepJobCounts = {}; // stepId → {total, completed} for tracking step completion
       let batchTotalJobs = 0;
       let batchCompletedJobs = 0;
+      let batchRunId = 0; // increments each time a batch starts
+      let batchCancelling = false; // cancel requested, waiting for jobs to end
       let savedBatches = [];
+      // Batch mode and normal mode each keep their own negative prompt; the
+      // textarea holds the active one and these hold the inactive one.
+      let normalNegative = ""; // meaningful only while in batch mode
+      let batchNegative = null; // null until batch mode has been used
 
       function maxConcurrent() {
         return turboMode ? 2 : 1;
@@ -2754,6 +2823,7 @@ text, watermark, blurry, ugly, deformed</textarea>
           : "none";
         if (!isBatchable && batchMode) {
           batchMode = false;
+          batchNegative = document.getElementById("negative").value;
           document.getElementById("batchBtn").classList.remove("active");
           document.getElementById("batchSection").style.display = "none";
           document.getElementById("promptSection").style.display = "";
@@ -2765,7 +2835,8 @@ text, watermark, blurry, ugly, deformed</textarea>
           document.getElementById("negative").value =
             "低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲";
         } else if (wf === "qwen2511") {
-          document.getElementById("negative").value = "";
+          // Staying in batch mode: keep the batch's own negative prompt
+          if (!batchMode) document.getElementById("negative").value = "";
         } else if (wf === "flux") {
           document.getElementById("width").value = 1024;
           document.getElementById("height").value = 1024;
@@ -2787,10 +2858,48 @@ text, watermark, blurry, ugly, deformed</textarea>
 
       // ── Batch mode ──────────────────────────────────────────────────────────
 
+      const DEFAULT_IDENTITY_TEXT =
+        "Preserve the person's exact identity: same face, facial features, skin tone, hair and body proportions as in the input image.";
+
+      function getIdentityLock() {
+        return {
+          enabled: document.getElementById("batchIdentityCb").checked,
+          text: document.getElementById("batchIdentityText").value,
+        };
+      }
+
+      function setIdentityLock(lock) {
+        document.getElementById("batchIdentityCb").checked = !!lock?.enabled;
+        document.getElementById("batchIdentityText").value =
+          lock?.text || DEFAULT_IDENTITY_TEXT;
+        updateIdentityTextVisibility();
+      }
+
+      function updateIdentityTextVisibility() {
+        document.getElementById("batchIdentityText").style.display =
+          document.getElementById("batchIdentityCb").checked ? "" : "none";
+      }
+
+      // Instruction to append to each step's prompt, or "" when off.
+      function activeIdentityText() {
+        const lock = getIdentityLock();
+        return lock.enabled ? lock.text.trim() : "";
+      }
+
+      setIdentityLock(null);
+
       function toggleBatchMode() {
         const wf = document.getElementById("workflowType").value;
         if (wf !== "qwen2511") return;
         batchMode = !batchMode;
+        const negativeEl = document.getElementById("negative");
+        if (batchMode) {
+          normalNegative = negativeEl.value;
+          if (batchNegative !== null) negativeEl.value = batchNegative;
+        } else {
+          batchNegative = negativeEl.value;
+          negativeEl.value = normalNegative;
+        }
         document
           .getElementById("batchBtn")
           .classList.toggle("active", batchMode);
@@ -2906,6 +3015,117 @@ text, watermark, blurry, ugly, deformed</textarea>
         );
       }
 
+      // Start a batch unit ({steps, baseImages, negative_prompt, loras}) now.
+      // Callers must ensure nothing else is processing.
+      function startBatchUnit(unit) {
+        // Compute the expected total upfront so the progress bar denominator
+        // is stable from the moment we start.
+        batchRunId++;
+        batchCancelling = false;
+        batchPendingJobs = {};
+        batchStepJobCounts = {};
+        batchCompletedJobs = 0;
+        batchTotalJobs = unit.steps.reduce(
+          (sum, _, idx) => sum + computeStepTotalFromList(unit.steps, idx),
+          0,
+        );
+        for (const step of unit.steps) {
+          const count = step.count || 1;
+          const stepParams = {
+            workflowType: "qwen2511",
+            prompt: step.prompt.trim(),
+            negative_prompt: unit.negative_prompt,
+            loras: unit.loras,
+            images: unit.baseImages,
+            batchStepId: step.id,
+            batchCount: count,
+          };
+          if (step.chainFrom === "original") {
+            batchStepJobCounts[step.id] = { total: count, completed: 0 };
+            for (let c = 0; c < count; c++) jobQueue.push({ ...stepParams });
+          } else {
+            // Count unknown until parent outputs arrive; initialise to 0
+            batchStepJobCounts[step.id] = { total: 0, completed: 0 };
+            if (!batchPendingJobs[step.chainFrom])
+              batchPendingJobs[step.chainFrom] = [];
+            batchPendingJobs[step.chainFrom].push(stepParams);
+          }
+        }
+        isProcessing = true;
+        setSpinner(true);
+        document.getElementById("downloadBtn").style.visibility = "hidden";
+        updateQueueDisplay();
+        maybeFillSlots();
+      }
+
+      // Ask RunPod to cancel a submitted job. Its slot is released by the poll
+      // loop once RunPod reports a final status.
+      async function requestJobCancel(params) {
+        try {
+          const res = await fetch(
+            `/api/cancel/${encodeURIComponent(params.jobId)}`,
+            { method: "POST" },
+          );
+          const data = await res.json();
+          if (!res.ok || data.error)
+            throw new Error(data.error || `HTTP ${res.status}`);
+        } catch (err) {
+          // The job may simply have finished first
+          if (!activeJobParams.includes(params)) return;
+          batchCancelling = false; // allow another attempt
+          updateQueueDisplay();
+          setStatus("Cancel failed: " + err.message, "error");
+        }
+      }
+
+      // Stop the current batch: drop its unsent jobs and cancel submitted ones.
+      async function cancelBatch() {
+        const runId = batchRunId;
+        const ok = await showConfirm(
+          "Cancel this batch? Running and queued jobs will be stopped.",
+          "Cancel batch",
+          "Keep running",
+        );
+        // The batch may have finished while the dialog was open
+        if (!ok || runId !== batchRunId || batchTotalJobs === 0) return;
+
+        batchCancelling = true;
+        jobQueue = jobQueue.filter((job) => !job.batchStepId);
+        batchPendingJobs = {};
+        setStatus("Cancelling batch…");
+        for (const params of activeJobParams) {
+          if (!params?.batchStepId) continue;
+          params.cancelled = true;
+          // Without an id yet, runJob sends the cancel once it has one
+          if (params.jobId) requestJobCancel(params);
+        }
+        settleQueue();
+      }
+
+      // Close out a cancelled batch and, once nothing is left to run, start the
+      // next pending submission.
+      function settleQueue() {
+        if (
+          batchCancelling &&
+          !activeJobParams.some((params) => params?.batchStepId)
+        ) {
+          batchCancelling = false;
+          batchTotalJobs = 0;
+          batchCompletedJobs = 0;
+          setStatus("Batch cancelled.", "success");
+        }
+        if (isProcessing && isBatchDone()) {
+          setSpinner(false);
+          isProcessing = false;
+          batchTotalJobs = 0;
+          batchCompletedJobs = 0;
+          if (pendingBatches.length > 0) {
+            startNextPendingBatch();
+          }
+        }
+        updateQueueDisplay();
+      }
+
       function startNextPendingBatch() {
         if (pendingBatches.length === 0) return;
         const next = pendingBatches.shift();
@@ -2920,38 +3140,7 @@ text, watermark, blurry, ugly, deformed</textarea>
           runJob(params, 0);
         } else {
           // type === 'batch'
-          batchPendingJobs = {};
-          batchStepJobCounts = {};
-          batchCompletedJobs = 0;
-          batchTotalJobs = next.steps.reduce(
-            (sum, _, idx) => sum + computeStepTotalFromList(next.steps, idx),
-            0,
-          );
-          for (const step of next.steps) {
-            const count = step.count || 1;
-            const stepParams = {
-              workflowType: "qwen2511",
-              prompt: step.prompt.trim(),
-              negative_prompt: next.negative_prompt,
-              loras: next.loras,
-              images: next.baseImages,
-              batchStepId: step.id,
-              batchCount: count,
-            };
-            if (step.chainFrom === "original") {
-              batchStepJobCounts[step.id] = { total: count, completed: 0 };
-              for (let c = 0; c < count; c++) jobQueue.push({ ...stepParams });
-            } else {
-              batchStepJobCounts[step.id] = { total: 0, completed: 0 };
-              if (!batchPendingJobs[step.chainFrom])
-                batchPendingJobs[step.chainFrom] = [];
-              batchPendingJobs[step.chainFrom].push(stepParams);
-            }
-          }
-          isProcessing = true;
-          setSpinner(true);
-          document.getElementById("downloadBtn").style.visibility = "hidden";
-          maybeFillSlots();
+          startBatchUnit(next);
           setStatus(
             `Starting queued batch: ${batchTotalJobs} job${batchTotalJobs !== 1 ? "s" : ""}`,
           );
@@ -2963,6 +3152,7 @@ text, watermark, blurry, ugly, deformed</textarea>
       function showBatchPreview() {
         if (batchSteps.length === 0) return;
         let totalJobs = 0;
+        const identityText = activeIdentityText();
         const items = batchSteps
           .map((step, idx) => {
             const count = step.count || 1;
@@ -2990,6 +3180,12 @@ text, watermark, blurry, ugly, deformed</textarea>
           .join("");
         document.getElementById("batchPreviewContent").innerHTML =
           items +
+          (identityText
+            ? `<div class="batch-preview-step">
+                <div class="batch-preview-step-label">Identity lock (added to every prompt)</div>
+                <div class="batch-preview-step-prompt">${escapeHtml(identityText)}</div>
+              </div>`
+            : "") +
           `<div class="batch-preview-total">Total: ${totalJobs} job${totalJobs !== 1 ? "s" : ""}</div>`;
         document.getElementById("batchPreviewOverlay").style.display = "flex";
       }
@@ -3044,6 +3240,10 @@ text, watermark, blurry, ugly, deformed</textarea>
         if (!batch) return;
         batchSteps = batch.steps.map((s) => ({ ...s }));
         document.getElementById("batchSaveName").value = batch.name;
+        // Batches saved before negative prompts were stored have none
+        document.getElementById("negative").value =
+          batch.negative_prompt ?? normalNegative;
+        setIdentityLock(batch.identity_lock);
         document.getElementById("batchLoadDropdown").style.display = "none";
         renderBatchSteps();
         setStatus(`Loaded batch: ${batch.name}`, "success");
@@ -3071,7 +3271,12 @@ text, watermark, blurry, ugly, deformed</textarea>
           return;
         }
         try {
-          const body = { name, steps: batchSteps };
+          const body = {
+            name,
+            steps: batchSteps,
+            negative_prompt: document.getElementById("negative").value,
+            identity_lock: getIdentityLock(),
+          };
           const existing = savedBatches.find((b) => b.name === name);
           if (existing) body.id = existing.id;
           const res = await fetch("/api/batches", {
@@ -3085,6 +3290,104 @@ text, watermark, blurry, ugly, deformed</textarea>
           setStatus("Batch saved.", "success");
         } catch (err) {
           setStatus("Save failed: " + err.message, "error");
+        }
+      }
+
+      function downloadBatchFile(batches, basename) {
+        const file = {
+          type: "runpod-webapp-batches",
+          version: 1,
+          batches: batches.map(
+            ({ name, steps, negative_prompt, identity_lock }) => ({
+              name,
+              steps,
+              negative_prompt,
+              identity_lock,
+            }),
+          ),
+        };
+        const blob = new Blob([JSON.stringify(file, null, 2)], {
+          type: "application/json",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${basename}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      function exportCurrentBatch() {
+        if (batchSteps.length === 0) {
+          setStatus("No steps to export.", "error");
+          return;
+        }
+        const name =
+          document.getElementById("batchSaveName").value.trim() ||
+          "Untitled batch";
+        downloadBatchFile(
+          [
+            {
+              name,
+              steps: batchSteps,
+              negative_prompt: document.getElementById("negative").value,
+              identity_lock: getIdentityLock(),
+            },
+          ],
+          `batch-${name.replace(/[\\/:*?"<>|\s]+/g, "-")}`,
+        );
+        setStatus(`Exported batch: ${name}`, "success");
+      }
+
+      async function exportAllBatches() {
+        await loadSavedBatches();
+        if (savedBatches.length === 0) {
+          setStatus("No saved batches to export.", "error");
+          return;
+        }
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        downloadBatchFile(
+          savedBatches,
+          `batches-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`,
+        );
+        setStatus(
+          `Exported ${savedBatches.length} batch${savedBatches.length !== 1 ? "es" : ""}.`,
+          "success",
+        );
+      }
+
+      async function importBatches(input) {
+        const file = input.files[0];
+        input.value = ""; // allow choosing the same file again
+        if (!file) return;
+        try {
+          let parsed;
+          try {
+            parsed = JSON.parse(await file.text());
+          } catch {
+            throw new Error("not a valid JSON file");
+          }
+          if (!parsed || typeof parsed !== "object")
+            throw new Error("not a batch export file");
+          const res = await fetch("/api/batches/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(parsed),
+          });
+          const data = await res.json();
+          if (data.error) throw new Error(data.error);
+          await loadSavedBatches();
+          if (data.imported.length === 1) {
+            loadBatchFromSaved(data.imported[0].id);
+            setStatus(`Imported batch: ${data.imported[0].name}`, "success");
+          } else {
+            setStatus(`Imported ${data.imported.length} batches.`, "success");
+          }
+        } catch (err) {
+          setStatus("Import failed: " + err.message, "error");
         }
       }
 
@@ -3116,15 +3419,23 @@ text, watermark, blurry, ugly, deformed</textarea>
         const negative_prompt = document.getElementById("negative").value;
         const loras = getActiveLoras();
 
+        const identityText = activeIdentityText();
+        const unit = {
+          type: "batch",
+          steps: batchSteps.map((s) => ({
+            ...s,
+            prompt: identityText
+              ? `${s.prompt.trim()}\n\n${identityText}`
+              : s.prompt,
+          })),
+          baseImages,
+          negative_prompt,
+          loras,
+        };
+
         // If something is already running, park the whole batch as a unit
         if (isProcessing) {
-          pendingBatches.push({
-            type: "batch",
-            steps: batchSteps.map((s) => ({ ...s })),
-            baseImages,
-            negative_prompt,
-            loras,
-          });
+          pendingBatches.push(unit);
           updateQueueDisplay();
           setStatus(
             `Batch queued (position ${pendingBatches.length})`,
@@ -3133,51 +3444,10 @@ text, watermark, blurry, ugly, deformed</textarea>
           return;
         }
 
-        // Reset batch tracking; compute expected total upfront so the
-        // progress bar denominator is stable from the moment we start.
-        batchPendingJobs = {};
-        batchStepJobCounts = {};
-        batchTotalJobs = batchSteps.reduce(
-          (sum, _, idx) => sum + computeStepTotalFromList(batchSteps, idx),
-          0,
-        );
-        batchCompletedJobs = 0;
-
-        for (const step of batchSteps) {
-          const count = step.count || 1;
-          const stepParams = {
-            workflowType: "qwen2511",
-            prompt: step.prompt.trim(),
-            negative_prompt,
-            loras,
-            images: baseImages,
-            batchStepId: step.id,
-            batchCount: count,
-          };
-          if (step.chainFrom === "original") {
-            batchStepJobCounts[step.id] = { total: count, completed: 0 };
-            for (let c = 0; c < count; c++) {
-              jobQueue.push({ ...stepParams });
-            }
-          } else {
-            // Count unknown until parent outputs arrive; initialise to 0
-            batchStepJobCounts[step.id] = { total: 0, completed: 0 };
-            if (!batchPendingJobs[step.chainFrom])
-              batchPendingJobs[step.chainFrom] = [];
-            batchPendingJobs[step.chainFrom].push(stepParams);
-          }
+        if (document.getElementById("resultImg").style.display === "none") {
+          document.getElementById("placeholder").style.display = "";
         }
-
-        if (!isProcessing) {
-          isProcessing = true;
-          setSpinner(true);
-          if (document.getElementById("resultImg").style.display === "none") {
-            document.getElementById("placeholder").style.display = "";
-          }
-          document.getElementById("downloadBtn").style.visibility = "hidden";
-        }
-        updateQueueDisplay();
-        maybeFillSlots();
+        startBatchUnit(unit);
         setStatus(
           `Batch started: ${batchTotalJobs} job${batchTotalJobs !== 1 ? "s" : ""} queued`,
         );
@@ -3192,13 +3462,16 @@ text, watermark, blurry, ugly, deformed</textarea>
         if (stepCount) stepCount.completed++;
 
         // Queue child jobs for every parent output (not just the first)
-        const pending = batchPendingJobs[params.batchStepId] || [];
+        const pending = params.cancelled
+          ? []
+          : batchPendingJobs[params.batchStepId] || [];
         if (pending.length > 0) {
           try {
             const res = await fetch(
               `/api/image-b64/${encodeURIComponent(filename)}`,
             );
             const { data } = await res.json();
+            if (params.cancelled) return; // cancelled during the fetch
             for (const pendingParams of pending) {
               const count = pendingParams.batchCount || 1;
               const chainedParams = {
@@ -3382,7 +3655,9 @@ text, watermark, blurry, ugly, deformed</textarea>
             pendingCount > 0
               ? ` · ${pendingCount} step${pendingCount !== 1 ? "s" : ""} waiting on chain`
               : "";
-          const html = `<div class="batch-progress-row">Batch: ${batchCompletedJobs} / ${batchTotalJobs} jobs complete${pendingNote}</div>`;
+          const html = `<div class="batch-progress-row">Batch: ${batchCompletedJobs} / ${batchTotalJobs} jobs complete${pendingNote}
+            <button class="batch-action-btn" onclick="cancelBatch()" ${batchCancelling ? "disabled" : ""}>${batchCancelling ? "Cancelling…" : "Cancel batch"}</button>
+          </div>`;
           if (batchProgressEl) {
             batchProgressEl.outerHTML = html;
           } else {
@@ -3534,7 +3809,10 @@ text, watermark, blurry, ugly, deformed</textarea>
       async function loadFromEntry(entry, imgBase) {
         showImage(`${imgBase}${entry.filename}`, entry.filename);
         document.getElementById("prompt").value = entry.prompt;
-        document.getElementById("negative").value = entry.negative_prompt || "";
+        if (batchMode) normalNegative = entry.negative_prompt || "";
+        else
+          document.getElementById("negative").value =
+            entry.negative_prompt || "";
         if (entry.workflow_type) {
           document.getElementById("workflowType").value = entry.workflow_type;
           onWorkflowChange();
@@ -4683,7 +4961,9 @@ text, watermark, blurry, ugly, deformed</textarea>
           const data = await res.json();
           if (data.error) throw new Error(data.error);
           jobId = data.id;
-          setStatus(`Job submitted — polling (id: ${jobId})…`);
+          params.jobId = jobId;
+          if (params.cancelled) requestJobCancel(params);
+          else setStatus(`Job submitted — polling (id: ${jobId})…`);
         } catch (err) {
           setStatus("Submission failed: " + err.message, "error");
           finishJob(slotIdx);
@@ -4701,7 +4981,7 @@ text, watermark, blurry, ugly, deformed</textarea>
             if (status === "IN_QUEUE" || status === "IN_PROGRESS") {
               activeJobStatus[slotIdx] = status;
               updateQueueDisplay();
-              if (!turboMode) {
+              if (!turboMode && !params.cancelled) {
                 const queueNote =
                   jobQueue.length > 0 ? ` · ${jobQueue.length} queued` : "";
                 setStatus(
@@ -4750,6 +5030,9 @@ text, watermark, blurry, ugly, deformed</textarea>
               refreshCredits();
               await handleBatchChain(params, imageEntry.filename);
               finishJob(slotIdx);
+            } else if (status === "CANCELLED") {
+              setStatus("Job cancelled.");
+              finishJob(slotIdx);
             } else if (status === "FAILED") {
               throw new Error(
                 `Job failed: ${data.error || JSON.stringify(data.output) || "no details"}`,
@@ -4771,16 +5054,7 @@ text, watermark, blurry, ugly, deformed</textarea>
         activeJobParams[slotIdx] = null;
         activeJobStatus[slotIdx] = null;
         maybeFillSlots(); // fill freed slot from within-unit queue if any
-        if (isBatchDone()) {
-          setSpinner(false);
-          isProcessing = false;
-          batchTotalJobs = 0;
-          batchCompletedJobs = 0;
-          if (pendingBatches.length > 0) {
-            startNextPendingBatch();
-          }
-        }
-        updateQueueDisplay();
+        settleQueue();
       }
 
       async function refreshCredits() {
